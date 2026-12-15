@@ -52,7 +52,7 @@ def register():
     return jsonify({"message": "Account created successfully"}), 201
 
 from flask_jwt_extended import create_access_token, create_refresh_token
-from flask import make_response
+from flask import current_app, make_response
 
 @auth_bp.route("/login", methods=["POST"])
 @limiter.limit("5 per minute")
@@ -84,39 +84,61 @@ def login():
         "refresh_token",
         refresh_token,
         httponly=True,      
-        secure=False,        
+        secure=current_app.config["REFRESH_COOKIE_SECURE"],
         samesite="Lax",      
         max_age=60 * 60 * 24 * 7  
     )
 
     return response
 
-from flask_jwt_extended import jwt_required, get_jwt, get_jwt_identity
+from flask_jwt_extended import decode_token, get_jwt, jwt_required
 from flask import request as flask_request
 
 @auth_bp.route("/refresh", methods=["POST"])
 def refresh():
-   
     refresh_token = flask_request.cookies.get("refresh_token")
     if not refresh_token:
         return jsonify({"error": "No refresh token found"}), 401
 
     try:
-        from flask_jwt_extended import decode_token
         decoded = decode_token(refresh_token)
-        identity = decoded["sub"]
-        claims = {"role": decoded["role"], "id": decoded["id"]}
-        new_access_token = create_access_token(identity=identity, additional_claims=claims)
-        return jsonify({"access_token": new_access_token}), 200
-    except Exception as e:
+    except Exception:
         return jsonify({"error": "Invalid or expired refresh token"}), 401
-    
+
+    # decode_token checks the signature and expiry only. An access token must
+    # not be usable here, and a refresh token revoked at logout must stay dead.
+    if decoded.get("type") != "refresh" or is_revoked(decoded["jti"]):
+        return jsonify({"error": "Invalid or expired refresh token"}), 401
+
+    claims = {"role": decoded["role"], "id": decoded["id"]}
+    new_access_token = create_access_token(identity=decoded["sub"], additional_claims=claims)
+    return jsonify({"access_token": new_access_token}), 200
+
+
+def is_revoked(jti):
+    return TokenBlocklist.query.filter_by(jti=jti).first() is not None
+
+
+def revoke(jti):
+    if not is_revoked(jti):
+        db.session.add(TokenBlocklist(jti=jti))
+
+
 @auth_bp.route("/logout", methods=["DELETE"])
 @jwt_required()
 def logout():
-    jti = get_jwt()["jti"]
-    blocked = TokenBlocklist(jti=jti)
-    db.session.add(blocked)
+    revoke(get_jwt()["jti"])
+
+    # Also revoke the refresh token in the httpOnly cookie, so a copied
+    # cookie cannot mint new access tokens after logout.
+    refresh_token = flask_request.cookies.get("refresh_token")
+    if refresh_token:
+        try:
+            decoded = decode_token(refresh_token, allow_expired=True)
+            if decoded.get("type") == "refresh":
+                revoke(decoded["jti"])
+        except Exception:
+            pass
     db.session.commit()
 
     response = make_response(jsonify({"message": "Successfully logged out"}), 200)
