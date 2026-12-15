@@ -1,10 +1,25 @@
 from flask import Flask
 from app.extensions import db, bcrypt, jwt
-from config import Config
+from config import Config, DEV_JWT_SECRET_KEY, DEV_SECRET_KEY
 
-def create_app():
+
+def check_secrets(config):
+    """Refuse to run in production with missing or placeholder secrets."""
+    if config.get("APP_ENV") != "production":
+        return
+    for name, placeholder in (("SECRET_KEY", DEV_SECRET_KEY),
+                              ("JWT_SECRET_KEY", DEV_JWT_SECRET_KEY)):
+        value = config.get(name)
+        if not isinstance(value, str) or not value or value == placeholder:
+            raise RuntimeError(f"{name} must be set to a real secret when APP_ENV=production")
+
+
+def create_app(config_overrides=None):
     app = Flask(__name__)
     app.config.from_object(Config)
+    if config_overrides:
+        app.config.update(config_overrides)
+    check_secrets(app.config)
     from app.extensions import db, bcrypt, jwt, limiter
 
     limiter.init_app(app)
